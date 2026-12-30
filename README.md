@@ -18,6 +18,8 @@ uv run --frozen python examples/vaa_g4.py
 uv run --frozen python examples/vaa_g12.py
 uv run --frozen python examples/daa_canaries.py
 uv run --frozen python examples/daa_returns.py
+uv run --frozen python examples/haa_g8.py
+uv run --frozen python examples/haa_u1.py
 ```
 
 All examples use synthetic prices and check their results. After setup they
@@ -121,8 +123,41 @@ Expected output is `January 2025 IEF weight: 50%`.
 - [Canary signals](examples/daa_canaries.py) compares cash weights of 0%, 50% and 100%.
 - [Return contributions](examples/daa_returns.py) traces a vacant risk position through the following month.
 
+## Hybrid Asset Allocation (HAA-G8 and HAA-U1)
+
+Both variants use TIP as a canary. If its momentum is zero or negative,
+the entire portfolio goes to the stronger of BIL and IEF. With positive TIP
+momentum, G8 can hold up to four risk ETFs at 25% each. Every vacant position
+goes to the best cash ETF. U1 holds SPY only when **both TIP and SPY have
+positive momentum**.
+
+In this U1 example, TIP rises but SPY stays flat. IEF has higher momentum
+than BIL, so it receives the entire allocation for January.
+
+```python
+import pandas as pd
+
+from taaportfolios.haa import HAA_U1
+
+months = pd.period_range("2023-12", periods=13, freq="M").astype(str)
+prices = pd.DataFrame(100.0, index=months, columns=["SPY", "BIL", "IEF", "TIP"])
+prices.loc["2024-12", ["TIP", "IEF"]] = [110, 103]
+
+strategy = HAA_U1(
+    prices[["SPY", "BIL", "IEF"]], ["SPY"], ["BIL", "IEF"], prices[["TIP"]]
+)
+weights = strategy.allocations().iloc[-1]
+print(f"January 2025 IEF weight: {weights['IEF']:.0%}")
+```
+
+Expected output is `January 2025 IEF weight: 100%`.
+
+- [HAA guide](docs/strategies/haa.md) covers momentum, allocation rules and the API.
+- [G8 example](examples/haa_g8.py) combines both IEF roles and checks the next month's return.
+- [U1 example](examples/haa_u1.py) checks all nine combinations of TIP and SPY momentum signs.
+
 ## Tests
 
 Run `uv run --frozen python -m pytest -q`. The synthetic tests work in a
-fresh checkout. PAA2, VAA and DAA regression tests require private phase 1 snapshots
+fresh checkout. Regression tests for all four strategies require private snapshots
 under `.references/phase1/` and are skipped if that directory is absent.
