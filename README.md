@@ -16,6 +16,8 @@ uv run --frozen python examples/paa_signal.py
 uv run --frozen python examples/paa_returns.py
 uv run --frozen python examples/vaa_g4.py
 uv run --frozen python examples/vaa_g12.py
+uv run --frozen python examples/daa_canaries.py
+uv run --frozen python examples/daa_returns.py
 ```
 
 All examples use synthetic prices and check their results. After setup they
@@ -87,8 +89,40 @@ Expected output is `January 2025 IEF weight: 100%`. See the
 [VAA guide](docs/strategies/vaa.md) for the cash allocation table, input
 columns, return timing and the two roles of LQD in G12.
 
+## Defensive Asset Allocation (DAA-G12)
+
+DAA-G12 uses two canary ETFs, BND and VWO, to set the cash weight.
+Each canary with zero or negative momentum adds 50 percentage points to
+cash. Only risk assets with positive momentum can fill the remaining
+positions. Unfilled positions stay unallocated.
+
+In this example BND is flat and VWO rises. The December signal reserves
+half the portfolio for the strongest cash ETF and allows three risk positions.
+
+```python
+import pandas as pd
+
+from taaportfolios.daa import DAA_G12
+
+risk = ["VWO"] + [f"R{i}" for i in range(1, 12)]
+cash = ["LQD", "IEF", "SHY"]
+months = pd.period_range("2023-12", periods=13, freq="M").astype(str)
+raw = pd.DataFrame(100.0, index=months, columns=risk + cash + ["BND"])
+raw.loc["2024-12", ["VWO", "R1", "R2", "IEF"]] = [110, 108, 106, 102]
+
+strategy = DAA_G12(raw[risk + cash], risk, cash, raw[["BND", "VWO"]])
+weights = strategy.allocations().iloc[-1]
+print(f"January 2025 IEF weight: {weights['IEF']:.0%}")
+```
+
+Expected output is `January 2025 IEF weight: 50%`.
+
+- [DAA-G12 guide](docs/strategies/daa.md) explains the two price tables and all nine methods.
+- [Canary signals](examples/daa_canaries.py) compares cash weights of 0%, 50% and 100%.
+- [Return contributions](examples/daa_returns.py) traces a vacant risk position through the following month.
+
 ## Tests
 
 Run `uv run --frozen python -m pytest -q`. The synthetic tests work in a
-fresh checkout. PAA2 and VAA regression tests require private phase 1 snapshots
+fresh checkout. PAA2, VAA and DAA regression tests require private phase 1 snapshots
 under `.references/phase1/` and are skipped if that directory is absent.
