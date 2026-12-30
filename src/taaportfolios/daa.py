@@ -3,249 +3,158 @@
 # Ref: https://papers.ssrn.com/sol3/papers.cfm?abstract_id=3212862
 # Copyright 2023 Enrique Amat Arocas (http://github.com/enriam)
 
-# ruff: no noqa: N803
-import numpy as np
 import pandas as pd
 
-# import streamlit as st
 
-
-# TAA Exceptions
 class NumberOfAssetsError(Exception):
-    def __init__(self, assets, message):
-        Exception.__init__(self, message)
+    def __init__(self, assets: list[str], message: str) -> None:
+        super().__init__(message)
         self.assets = assets
 
 
 class AssetMismatchError(Exception):
-    def __init__(self, asset1, asset2, message):
-        Exception.__init__(self, message)
+    def __init__(self, asset1: str, asset2: str, message: str) -> None:
+        super().__init__(message)
         self.assets = (asset1, asset2)
 
 
 class NotEnoughDataError(Exception):
-    def __init__(self, asset, message):
-        Exception.__init__(self, message)
+    def __init__(self, asset: list[str], message: str) -> None:
+        super().__init__(message)
         self.assets = asset
 
 
 class DAA_G12:
-    _nmin = 13  # min number of historical prices needed
-    _N = 12  # number of risk assets
-    _C = 3  # number of cash assets
-    _c = 1  # max number of cash assets to invest simultaneously
-    _B = 2  # max num of bad assets
-    _T = 6  # max num of risk assets to invest simultaneously
+    """Defensive Asset Allocation with two independent canary signals.
 
-    def __init__(self, prices, risk_assets, cash_assets, canary_prices):
-        """
-        prices: DataFrame with prices series for all tickers in columns
-        cash_assets: list with tickers for the cash assets to identify
-            them as column names in "prices".
-        T: int number of risk assets to invest simultaneously
-        B: max num of bad assets before sending all capital to cash
-        """
-        # assignments
+    Parameters
+    ----------
+    prices : pandas.DataFrame
+        At least 13 monthly adjusted closes indexed by YYYY-MM in time order.
+    risk_assets, cash_assets : list of str
+        Ordered labels for 12 risk and three cash assets. Use distinct
+        labels for shared ETFs such as LQD_r and LQD_c.
+    canary_prices : pandas.DataFrame
+        Monthly closes for BND and VWO aligned with the investment universe.
+        VWO can also appear in the risk group.
+    """
+
+    _nmin = 13
+    _N = 12
+    _C = 3
+    _B = 2
+    _T = 6
+
+    def __init__(
+        self,
+        prices: pd.DataFrame,
+        risk_assets: list[str],
+        cash_assets: list[str],
+        canary_prices: pd.DataFrame,
+    ) -> None:
+        if len(risk_assets) != self._N:
+            msg = f"Invalid number of Risk Assets, {self._N} are required."
+            raise NumberOfAssetsError(risk_assets, msg)
+        if len(cash_assets) != self._C:
+            msg = f"Invalid number of Cash Assets, {self._C} are required."
+            raise NumberOfAssetsError(cash_assets, msg)
+        short = [
+            asset
+            for asset in risk_assets + cash_assets
+            if len(prices[asset]) < self._nmin
+        ]
+        if short:
+            msg = "Not enough history, at least 13 months are required."
+            raise NotEnoughDataError(short, msg)
+
         self._prices = prices
+        self._r_assets = risk_assets
         self._c_assets = cash_assets
-        self._r_assets = risk_assets  # note: LQD is also in cash_assets
         self._canary_prices = canary_prices
 
-        # input validation
-        if len(self._r_assets) != self._N:
-            msg = f"Invalid number of Risk Assets, {self._N} are required."
-            raise NumberOfAssetsError(self._r_assets, msg)
+    def __str__(self) -> str:
+        return "Class DAA - Defensive Asset Allocation"
 
-        if len(self._c_assets) != self._C:
-            msg = f"Invalid number of Cash Assets, {self._C} are required."
-            raise NumberOfAssetsError(self._c_assets, msg)
-
-        _error_assets = []
-        for ticker in self._r_assets + self._c_assets:
-            if len(prices[ticker]) < self._nmin:
-                _error_assets.append(ticker)
-        if len(_error_assets) > 0:
-            msg = "Not enough history, at least 13 months are required."
-            raise NotEnoughDataError(_error_assets, msg)
-
-    def __str__(self):
-        return "Class VAA - Vigilant Asset Allocation"
-
-    def _var_n_top(self, w13612, w13612_cnry):
-        """
-        Returns a dataframe filled with 0 or 1 based on w13612 values and
-        a variable number of largest values to select for each row (this is
-        due to the Easy Trading mechanism in VAA:
-            - 1 is assigned if value belongs to the t largest values; only
-            positive values are taken into account except if allowneg=True
-            - 0 is assigned otherwise.
-        """
-        # Initialize the output dataframe with zeros
-        top_n_df = pd.DataFrame(
-            0,
-            index=w13612.index,
-            columns=w13612.columns,
-            dtype=int,
-        )
-
-        # Count the number of bad assets per row (Easy Trading formula)
-        b = (w13612_cnry < 0).sum(axis=1)
-
-        # Calculate number of assets to invest in for each row
-        t = (
-            (self._T - np.floor(b * self._T / self._B))
-            .clip(lower=0)
-            .astype(int)
-        )
-
-        # Iterate through each row's index and apply top-n logic
-        for idx, row in w13612.iterrows():
-            # Get indices of the top t positive values in the row
-            top_idxs = row[row > 0].nlargest(t[idx]).index
-            # Set 1 for those indices in the result dataframe
-            top_n_df.loc[idx, top_idxs] = 1
-
-        return top_n_df
-
-    def _const_n_top(self, df, n, *, allowneg=False):
-        """
-        Returns a dataframe filled with 0 or 1 based on w13612 values:
-            - 1 is assigned if value belongs to the n largest values; only
-            positive values are taken into account except if allowneg=True
-            - 0 is assigned otherwise.
-
-        Parameter allowneg is meant for cash assets, for which sometimes
-        you have to allocate capital to the strongest one even if its w13612
-        is negative.
-        """
-
-        # Note: in the following dataframe creation, if dtype is not set, then
-        # when calculating returns() the values are not floats, which causes
-        # an exception when trying to round() decimals.
-        top_n_df = pd.DataFrame(index=df.index, columns=df.columns, dtype=int)
-
-        for index, row in df.iterrows():
-            # get indices of the top n positive values
-            if allowneg:
-                top_idxs = row.nlargest(n).index
-            else:
-                top_idxs = row[row > 0].nlargest(n).index
-            # set 1 for top_indices and 0 for the rest
-            top_n_df.loc[index] = df.columns.isin(top_idxs).astype(int)
-
-        return top_n_df
-
-    def selected(self):
-        """
-        Returns a dataframe with 1 for the assets that shall be allocated
-        capital and 0 for those that shall not.
-        """
-        selected_r = self._var_n_top(
-            self.w13612()[self._r_assets],
-            self.w13612_cnry(),
-        )
-        selected_c = self._const_n_top(
-            self.w13612()[self._c_assets],
-            n=self._c,
-            allowneg=True,
-        )
-
-        return pd.concat([selected_r, selected_c], axis=1)
-
-    def _w13612(self, prices):
-        """
-        Calculates the 13612W indicator for a DataFrame with series of
-        prices. Any row that contains one or more NaNs will be dropped,
-        usually this will only be the oldest 13 rows.
-        """
+    def _w13612(self, prices: pd.DataFrame) -> pd.DataFrame:
+        """Compute weighted momentum after the first 12 monthly closes."""
         if len(prices) < self._nmin:
-            msg = (
-                f"A series of at least {self._nmin} prices are required"
-                "to evaluate the VAA model."
-            )
+            msg = f"At least {self._nmin} prices are required to evaluate DAA."
             raise ValueError(msg)
-
-        # # shift prices
-        p0 = prices
-        p1 = prices.shift(1)
-        p3 = prices.shift(3)
-        p6 = prices.shift(6)
-        p12 = prices.shift(12)
-
-        w_13612 = (
-            12 * (p0 / p1 - 1)
-            + 4 * (p0 / p3 - 1)
-            + 2 * (p0 / p6 - 1)
-            + (p0 / p12 - 1)
+        weighted = (
+            12 * (prices / prices.shift(1) - 1)
+            + 4 * (prices / prices.shift(3) - 1)
+            + 2 * (prices / prices.shift(6) - 1)
+            + (prices / prices.shift(12) - 1)
         ) / 4
-        # drop NaNs, convert to percent format and round
-        return (w_13612 * 100).dropna()
+        return (weighted * 100).dropna()
 
-    def w13612(self):
-        """Wrapper function for w13612 for the investment universe"""
+    def w13612(self) -> pd.DataFrame:
+        """Return investment universe momentum in percent."""
         return self._w13612(self._prices)
 
-    def w13612_cnry(self):
-        """Wrapper function for w13612 for canary assets"""
+    def w13612_cnry(self) -> pd.DataFrame:
+        """Return canary momentum in percent."""
         return self._w13612(self._canary_prices)
 
-    def percents(self):
-        # get w13612 only for the canary assets
-        w13612_cnry = self.w13612_cnry()
-        # count b = number of assets with negative w13612
-        b = w13612_cnry[w13612_cnry < 0].count(axis=1)
+    def _risk_slots(self, canaries: pd.DataFrame) -> pd.Series:
+        """Reserve three of the six positions for each defensive canary."""
+        # Count exact zeros before rounding the displayed canary scores.
+        bad = canaries.le(0).sum(axis=1)
+        cash_slots = (bad * self._T // self._B).clip(upper=self._T)
+        return (self._T - cash_slots).astype(int)
 
-        # -- Calculate BF (VAA Easy Trading formula)
-        percents = pd.DataFrame(
-            index=w13612_cnry.index,
-            columns=["BF", "RF"],
-            dtype=float,
-        )
-        percents["BF"] = 1.0
-        percents.loc[b < self._B, "BF"] = (1 / self._T) * np.floor(
-            b * self._T / self._B
-        )
-        # percents cannot be > 1
-        percents.loc[percents["BF"] > 1, "BF"] = 1.0
+    def _selection(self, momentum: pd.DataFrame, slots: pd.Series) -> pd.DataFrame:
+        # Keep the original integer risk mask and floating-point cash mask.
+        risk = pd.DataFrame(0, index=momentum.index, columns=self._r_assets)
+        cash = pd.DataFrame(0.0, index=momentum.index, columns=self._c_assets)
+        for month, row in momentum[self._r_assets].iterrows():
+            top = row[row > 0].nlargest(slots.at[month]).index
+            risk.loc[month] = risk.columns.isin(top).astype(int)
+        for month, row in momentum[self._c_assets].iterrows():
+            # Pick the strongest cash asset even if all three are negative.
+            cash.loc[month] = cash.columns.isin(row.nlargest(1).index).astype(float)
+        return pd.concat([risk, cash], axis=1)
 
-        # -- Calculate RF per each asset selected
-        # num of risk assets to invest in (Easy Trading formula)
-        t = np.fmax(self._T - np.floor(b * self._T / self._B), 0.0)
-        # RF = 1 - CF
-        percents["RF"] = (1.0 - percents["BF"]) / t
-        # some t are 0 -> division by 0 causes NaN
-        percents["RF"] = percents["RF"].fillna(0)
+    def selected(self) -> pd.DataFrame:
+        """Select positive risk candidates and the strongest cash asset."""
+        return self._selection(self.w13612(), self._risk_slots(self.w13612_cnry()))
 
-        return percents
+    def _fractions(self, slots: pd.Series) -> pd.DataFrame:
+        cash = (1 / self._T) * (self._T - slots)
+        risk = (1 - cash).div(slots.where(slots > 0)).fillna(0.0)
+        return pd.DataFrame({"BF": cash, "RF": risk})
 
-    def returns(self):
+    def percents(self) -> pd.DataFrame:
+        """Return decimal weights for cash (BF) and each risk position (RF)."""
+        return self._fractions(self._risk_slots(self.w13612_cnry()))
+
+    def _weights(self, momentum: pd.DataFrame, canaries: pd.DataFrame) -> pd.DataFrame:
+        slots = self._risk_slots(canaries)
+        selected = self._selection(momentum, slots)
+        fractions = self._fractions(slots)
+        risk = selected[self._r_assets].mul(fractions["RF"], axis=0)
+        cash = selected[self._c_assets].mul(fractions["BF"], axis=0)
+        return pd.concat([risk, cash], axis=1)
+
+    def allocations(self) -> pd.DataFrame:
+        """Return next-month decimal weights at each close.
+
+        Unfilled risk positions stay unallocated when too few assets have
+        strictly positive momentum. Cash depends only on the canaries.
         """
-        Returns a dataframe with the VAA total monthly returns and the
-        contribution of each asset to it.
-        """
-        # calculate returns for all assets
-        asset_returns = self._prices.pct_change()
-        # filter asset returns by rank of good assets
-        df1 = asset_returns[self._nmin :] * self.selected().shift(1)
-        # risk assets
-        risk_returns = df1[self._r_assets].mul(
-            self.percents()["RF"].shift(1),
-            axis=0,
-        )
-        # cash assets
-        cash_returns = df1[self._c_assets].mul(
-            self.percents()["BF"].shift(1),
-            axis=0,
-        )
-        # paa all together
-        daa_returns = pd.concat([risk_returns, cash_returns], axis=1)
-        return daa_returns.dropna()  # first row is NaN
+        return self._weights(self.w13612(), self.w13612_cnry())
 
-    def yearly_returns(self, *, fullyears=True):
-        """
-        Convert monthly returns in yearly returns
-        """
-        # monthly total return
+    def returns(self) -> pd.DataFrame:
+        """Return monthly ETF contributions using prior closing weights."""
+        weights = self.allocations().shift(1)
+        changes = self._prices.pct_change().iloc[self._nmin :]
+        return (changes[weights.columns] * weights).dropna()
+
+    def yearly_returns(self, *, fullyears: bool = True) -> pd.Series:
+        """Compound portfolio returns by year, skipping partial years by default."""
+        if len(self._prices) == self._nmin:
+            return pd.Series(dtype="float64")
+
         monthly_returns = self.returns().sum(axis=1)
         # convert the index to a datetime index if not already
         monthly_returns.index = pd.to_datetime(
@@ -272,93 +181,36 @@ class DAA_G12:
             if fullyears and len(returns_for_year) < month_in_year:
                 continue
             cumulative_returns = (1 + returns_for_year).cumprod() - 1
-            yearly_returns.loc[year] = cumulative_returns.iloc[-1]
+            yearly_returns.at[year] = cumulative_returns.iloc[-1]
         # delete rows with NaN
         return yearly_returns.dropna()
 
-    def allocations(self):
-        """
-        Returns a dataframe with asset allocations for each row (=months).
-        """
-        df_allocations = self.selected().copy()
-        df_allocations[self._r_assets] = df_allocations[self._r_assets].mul(
-            self.percents()["RF"],
-            axis=0,
-        )
-        df_allocations[self._c_assets] = df_allocations[self._c_assets].mul(
-            self.percents()["BF"],
-            axis=0,
-        )
-        return df_allocations
-
-    def month_profile(self, month):
-        """
-        Returns a dataframe with ETF assets as index and 13612W, Rank,
-        Percentage and Capital as columns, with the last known value for
-        those parameters. This dataframe is useful to see the details of
-        next month allocations.
-        """
-        # create next month allocation dataframe
-        profile = pd.DataFrame(
-            round(self.w13612().loc[month, :], 2),
-        )
-
-        profile.columns = ["13612W"]
+    @staticmethod
+    def _profile(momentum: pd.DataFrame) -> pd.DataFrame:
+        """Format one month of momentum for display."""
+        profile = momentum.iloc[0].round(2).to_frame("13612W")
         profile.index.name = "ETF"
-
-        # rank c assets: sort by w13612 and assign rank
-        c_sorted = profile.loc[self._c_assets, :].sort_values(
-            by="13612W",
-            ascending=False,
-        )
-        ranks = [100 + i for i in range(1, self._C + 1)]
-        c_sorted["c_ranks"] = ranks  # [101, 102, 103, ...]
-
-        # rank r assets: sort by w13612 and assign rank
-        r_sorted = profile.loc[self._r_assets, :].sort_values(
-            by="13612W",
-            ascending=False,
-        )
-        r_sorted["r_ranks"] = list(range(1, self._N + 1))
-
-        # add to allocations df
-        profile["Ranking"] = pd.concat(
-            [r_sorted["r_ranks"], c_sorted["c_ranks"]],
-        )
-
-        # percent allocations = selected assets x BF/RF percent
-        c_percents = (
-            self.selected().loc[month, self._c_assets]
-            * self.percents().loc[month, "BF"]
-        )
-        r_percents = (
-            self.selected().loc[month, self._r_assets]
-            * self.percents().loc[month, "RF"]
-        )
-        # add to allocations df
-        profile["%"] = pd.concat([r_percents, c_percents]) * 100
-
-        # Canary assets profile
-        profile_cnry = pd.DataFrame(
-            round(self.w13612_cnry().loc[month, :], 2),
-        )
-        profile_cnry = profile_cnry.rename({"BND": " BND", "VWO": " VWO"})
-        profile_cnry.columns = ["13612W"]
-        profile_cnry.index.name = "ETF"
-        # profile_cnry["Ranking"] = {" BND": "", " VWO": ""}
-        # profile_cnry["%"] = {" BND": "", " VWO": ""}
-
-        return pd.concat([profile, profile_cnry], axis=0)
-
-    def month_profile_cnry(self, month):
-        """
-        Returns a dataframe with canary ETFs and their 13612W values for
-        the specified month.
-        """
-        profile = pd.DataFrame(
-            round(self.w13612_cnry().loc[month, :], 2),
-        )
-        profile.columns = ["13612W"]
-        profile.index.name = "ETF"
-
         return profile
+
+    def month_profile(self, month: str) -> pd.DataFrame:
+        """Show ranks, next-month weights (%) and canaries for a YYYY-MM close."""
+        momentum = self.w13612().loc[[month]]
+        canaries = self.w13612_cnry().loc[[month]]
+        profile = self._profile(momentum)
+        # Rank displayed values but select assets using unrounded momentum.
+        risk = profile.loc[self._r_assets].sort_values("13612W", ascending=False)
+        cash = profile.loc[self._c_assets].sort_values("13612W", ascending=False)
+        profile["Ranking"] = pd.concat(
+            [
+                pd.Series(range(1, self._N + 1), index=risk.index),
+                pd.Series(range(101, 101 + self._C), index=cash.index),
+            ]
+        )
+        profile["%"] = self._weights(momentum, canaries).iloc[0] * 100
+        # Preserve the combined profile's distinct canary labels.
+        signals = self._profile(canaries).rename(index={"BND": " BND", "VWO": " VWO"})
+        return pd.concat([profile, signals])
+
+    def month_profile_cnry(self, month: str) -> pd.DataFrame:
+        """Return rounded momentum for the canaries with their original labels."""
+        return self._profile(self.w13612_cnry().loc[[month]])
