@@ -9,44 +9,61 @@ import pandas as pd
 
 # PAA Exceptions
 class NumberOfAssetsError(Exception):
-    def __init__(self, assets, message):
-        Exception.__init__(self, message)
+    def __init__(self, assets: list[str], message: str) -> None:
+        super().__init__(message)
         self.assets = assets
 
 
 class AssetMismatchError(Exception):
-    def __init__(self, asset1, asset2, message):
-        Exception.__init__(self, message)
+    def __init__(self, asset1: str, asset2: str, message: str) -> None:
+        super().__init__(message)
         self.assets = (asset1, asset2)
 
 
 class NotEnoughDataError(Exception):
-    def __init__(self, asset, message):
-        Exception.__init__(self, message)
+    def __init__(self, asset: list[str], message: str) -> None:
+        super().__init__(message)
         self.assets = asset
 
 
-# PAA Class
 class PAA:
+    """Protective Asset Allocation with monthly rebalancing.
+
+    Parameters
+    ----------
+    prices : pandas.DataFrame
+        Monthly adjusted closes in chronological order, indexed by YYYY-MM.
+        Supply at least 13 months for 12 risk assets and two cash assets.
+    cash_assets : list of str, optional
+        Cash tickers, defaulting to the last two columns.
+    protection : int, default 2
+        Protection level. Values other than 1 and 2 fall back to 2.
+    """
+
     _sma = 13  # simple moving average period for MOM calculation
     _N = 12  # number of risk assets
     _C = 2  # number of cash assets
     _T = 6  # max number of risk assets invested simultaneously
 
-    def __init__(self, prices, cash_assets=None, protection=2):
+    def __init__(
+        self,
+        prices: pd.DataFrame,
+        cash_assets: list[str] | None = None,
+        protection: int = 2,
+    ) -> None:
         # assignments
         self._prices = prices
         self._paa_level = protection if protection in [1, 2] else 2
         self._n1 = self._N * self._paa_level / 4  # threshold for good assets
 
         if cash_assets is None:
-            self._c_assets = prices.columns[-2:]
-            self._r_assets = prices.columns[:-2]
+            self._c_assets = prices.columns[-2:].tolist()
+            self._r_assets = prices.columns[:-2].tolist()
         else:
             self._c_assets = cash_assets
-            self._r_assets = list(
-                filter(lambda x: x not in set(cash_assets), prices.columns),
-            )
+            self._r_assets = [
+                ticker for ticker in prices.columns if ticker not in cash_assets
+            ]
 
         # input validation
         if len(self._r_assets) != self._N:
@@ -65,118 +82,70 @@ class PAA:
             msg = "Not enough history, at least 13 months are required."
             raise NotEnoughDataError(_error_assets, msg)
 
-    def __str__(self):
+    def __str__(self) -> str:
         return "Class PAA - Protective Asset Allocation"
 
-    def _top_n_in_row(self, df, moms, *, allowneg=False):
-        """
-        Returns a dataframe filled with 0 or 1 based on MOM values:
-            - 1 is assigned if value belongs to the n largest values; only
-            positive values are taken into account except if allowneg=True
-            - 0 is assigned otherwise.
+    def MOMs(self) -> pd.DataFrame:
+        """Return percentage momentum relative to the 13-close average."""
+        average = self._prices.rolling(window=self._sma).mean()
+        start = self._sma - 1
+        return (self._prices.iloc[start:] / average.iloc[start:] - 1) * 100
 
-        Parameter allowneg is meant for cash assets, for which sometimes
-        you have to allocate capital to the strongest one even if its MOM is
-        negative.
-        """
+    @staticmethod
+    def _top_n_in_row(
+        momentum: pd.DataFrame, count: int, *, allow_negative: bool = False
+    ) -> pd.DataFrame:
+        """Select candidates, breaking ties in input column order."""
+        mask = pd.DataFrame(0.0, index=momentum.index, columns=momentum.columns)
+        for month, row in momentum.iterrows():
+            candidates = row if allow_negative else row[row > 0]
+            top = candidates.nlargest(count).index
+            mask.loc[month] = momentum.columns.isin(top).astype(float)
+        return mask
 
-        # Note: in the following dataframe creation, if dtype is not set, then
-        # when calculating returns() the values are not floats, which causes
-        # an exception when trying to round() decimals.
-        top_n_df = pd.DataFrame(index=df.index, columns=df.columns, dtype=int)
+    def _selection(self, momentum: pd.DataFrame) -> pd.DataFrame:
+        risk = self._top_n_in_row(momentum[self._r_assets], self._T)
+        cash = self._top_n_in_row(momentum[self._c_assets], 1, allow_negative=True)
+        return pd.concat([risk, cash], axis=1)
 
-        for index, row in df.iterrows():
-            # get indices of the top n positive values
-            if allowneg:
-                top_idxs = row.nlargest(moms).index
-            else:
-                top_idxs = row[row > 0].nlargest(moms).index
-            # set 1 for top_indices and 0 for the rest
-            top_n_df.loc[index] = df.columns.isin(top_idxs).astype(int)
+    def selected(self) -> pd.DataFrame:
+        """Return a binary candidate mask, including zero-weight selections."""
+        return self._selection(self.MOMs())
 
-        return top_n_df
-
-    def selected(self):
-        """
-        Returns a dataframe with 1 for the assets that shall be allocated
-        capital and 0 for those that shall not.
-        """
-        selected_r = self._top_n_in_row(
-            self.MOMs()[self._r_assets],
-            moms=self._T,
+    def _fractions(self, momentum: pd.DataFrame) -> pd.DataFrame:
+        positive = momentum[self._r_assets].gt(0).sum(axis=1)
+        bond = ((self._N - positive) / (self._N - self._n1)).where(
+            positive > self._n1, 1.0
         )
-        selected_c = self._top_n_in_row(
-            self.MOMs()[self._c_assets],
-            moms=1,
-            allowneg=True,
-        )
+        return pd.DataFrame({"BF": bond, "RF": (1 - bond) / self._T})
 
-        return pd.concat([selected_r, selected_c], axis=1)
+    def percents(self) -> pd.DataFrame:
+        """Return decimal weights for cash (BF) and each risk asset (RF)."""
+        return self._fractions(self.MOMs())
 
-    def MOMs(self):
-        """
-        Returns a dataframe with MOM values for all rows (=months) for all
-        columns (=tickers).
-        """
-        # Simple Moving Average (period = 13)
-        SMAs = self._prices.rolling(window=self._sma).mean()
-        # calculate MOM table (remove first sma=13 rows: NaNs in SMAs)
-        return (
-            self._prices.iloc[self._sma - 1 :] / SMAs[self._sma - 1 :] - 1
-        ) * 100
+    def _weights(self, momentum: pd.DataFrame) -> pd.DataFrame:
+        selected = self._selection(momentum)
+        fractions = self._fractions(momentum)
+        risk = selected[self._r_assets].mul(fractions["RF"], axis=0)
+        cash = selected[self._c_assets].mul(fractions["BF"], axis=0)
+        return pd.concat([risk, cash], axis=1)
 
-    def percents(self):
-        # remove cash assets
-        df_risk_moms = self.MOMs().drop(self._c_assets, axis=1)
+    def allocations(self) -> pd.DataFrame:
+        """Return decimal weights at each close for the following month."""
+        return self._weights(self.MOMs())
 
-        # count n = number of positive MOMs
-        n = df_risk_moms.apply(lambda row: row[row > 0].count(), axis=1)
+    def returns(self) -> pd.DataFrame:
+        """Return each ETF's decimal contribution using prior-month weights."""
+        weights = self.allocations().shift(1)
+        changes = self._prices.pct_change().iloc[self._sma :]
+        return (changes[weights.columns] * weights).dropna()
 
-        # calculate BF based on PAA formula
-        df_percents = pd.DataFrame(
-            index=df_risk_moms.index,
-            columns=["BF", "RF"],
-            dtype=float,
-        )
-        df_percents["BF"] = 1.0
-        df_percents.loc[n > self._n1, "BF"] = (self._N - n) / (
-            self._N - self._n1
-        )
-
-        # calculate RF -> IMPORTANT: valid only for protection levels 1 and 2
-        df_percents["RF"] = (1 - df_percents["BF"]) / self._T
-
-        return df_percents
-
-    def returns(self):
-        """
-        Returns a dataframe with the PAA total monthly returns and the
-        contribution of each asset to it.
-        """
-        # calculate returns for all assets
-        asset_returns = self._prices.pct_change()
-        # filter asset returns by rank of good assets
-        df1 = asset_returns[self._sma :] * self.selected().shift(1)
-        # risk assets
-        risk_returns = df1[self._r_assets].mul(
-            self.percents()["RF"].shift(1),
-            axis=0,
-        )
-        # cash assets
-        cash_returns = df1[self._c_assets].mul(
-            self.percents()["BF"].shift(1),
-            axis=0,
-        )
-        # paa all together
-        paa_returns = pd.concat([risk_returns, cash_returns], axis=1)
-        return paa_returns.dropna()  # first row is NaN
-
-    def yearly_returns(self, *, fullyears=True):
-        """
-        Convert monthly returns in yearly returns
-        """
+    def yearly_returns(self, *, fullyears: bool = True) -> pd.Series:
+        """Compound monthly portfolio returns, excluding partial years by default."""
         # monthly total return
         monthly_returns = self.returns().sum(axis=1)
+        if len(self._prices) == self._sma:
+            return pd.Series(dtype="float64")
         # convert the index to a datetime index if not already
         monthly_returns.index = pd.to_datetime(
             monthly_returns.index,
@@ -202,65 +171,24 @@ class PAA:
             if fullyears and len(returns_for_year) < month_in_year:
                 continue
             cumulative_returns = (1 + returns_for_year).cumprod() - 1
-            yearly_returns.loc[year] = cumulative_returns.iloc[-1]
+            yearly_returns.at[year] = cumulative_returns.iloc[-1]
         # delete rows with NaN
         return yearly_returns.dropna()
 
-    def allocations(self):
-        """
-        Returns a dataframe with asset allocations for each row (=months).
-        """
-        df_allocations = self.selected().copy()
-        df_allocations[self._r_assets] = df_allocations[self._r_assets].mul(
-            self.percents()["RF"],
-            axis=0,
-        )
-        df_allocations[self._c_assets] = df_allocations[self._c_assets].mul(
-            self.percents()["BF"],
-            axis=0,
-        )
-        return df_allocations
-
-    def month_profile(self, month):
-        """
-        Returns a dataframe with ETF assets as index and MOM, Rank, Percentage
-        and Capital as columns, with the last known value for those parameters.
-        This dataframe is useful to see the details of next month allocations.
-        """
-        # create next month allocation dataframe
-        profile = pd.DataFrame(round(self.MOMs().loc[month, :], 2))
-        profile.columns = ["MOM"]
+    def month_profile(self, month: str) -> pd.DataFrame:
+        """Return MOM, Ranking and next-month weight (%) for a YYYY-MM close."""
+        momentum = self.MOMs().loc[[month]]
+        profile = momentum.iloc[0].round(2).to_frame("MOM")
         profile.index.name = "ETF"
 
-        # rank c assets: sort by mom and assign rank
-        c_sorted = profile.loc[self._c_assets, :].sort_values(
-            by="MOM",
-            ascending=False,
-        )
-        c_sorted["c_ranks"] = [101, 102]
-
-        # rank r assets: sort by mom and assign rank
-        r_sorted = profile.loc[self._r_assets, :].sort_values(
-            by="MOM",
-            ascending=False,
-        )
-        r_sorted["r_ranks"] = list(range(1, self._N + 1))
-
-        # add to allocations df
+        # Display ranks use rounded MOM. Portfolio weights use full precision.
+        risk = profile.loc[self._r_assets].sort_values("MOM", ascending=False)
+        cash = profile.loc[self._c_assets].sort_values("MOM", ascending=False)
         profile["Ranking"] = pd.concat(
-            [r_sorted["r_ranks"], c_sorted["c_ranks"]],
+            [
+                pd.Series(range(1, self._N + 1), index=risk.index),
+                pd.Series([101, 102], index=cash.index),
+            ]
         )
-
-        # percent allocations = selected assets x BF/RF percent
-        c_percents = (
-            self.selected().loc[month, self._c_assets]
-            * self.percents().loc[month, "BF"]
-        )
-        r_percents = (
-            self.selected().loc[month, self._r_assets]
-            * self.percents().loc[month, "RF"]
-        )
-        # add to allocations df
-        profile["%"] = pd.concat([r_percents, c_percents]) * 100
-
+        profile["%"] = self._weights(momentum).iloc[0] * 100
         return profile
