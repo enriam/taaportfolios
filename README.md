@@ -14,9 +14,11 @@ repository root, install the locked dependencies and run the examples.
 uv sync --frozen
 uv run --frozen python examples/paa_signal.py
 uv run --frozen python examples/paa_returns.py
+uv run --frozen python examples/vaa_g4.py
+uv run --frozen python examples/vaa_g12.py
 ```
 
-Both examples use synthetic prices and check their results. After setup they
+All examples use synthetic prices and check their results. After setup they
 run offline without market data files or API credentials.
 
 ## Protective Asset Allocation (PAA2)
@@ -52,8 +54,41 @@ the signal close. A fourteenth close is needed to measure the first return.
 - [Inspect a monthly signal](examples/paa_signal.py) shows individual ETF weights.
 - [Calculate historical returns](examples/paa_returns.py) covers full and partial years.
 
+## Vigilant Asset Allocation (VAA-G4 and VAA-G12)
+
+VAA ranks ETFs using weighted returns over 1, 3, 6 and 12 months. A risk
+asset with zero or negative momentum counts toward the cash threshold.
+
+| Variant | When does it move to cash? | Example |
+| --- | --- | --- |
+| VAA-G4 | One non-positive score among four risk ETFs moves the entire portfolio to cash. | [Compare January returns and February weights](examples/vaa_g4.py) |
+| VAA-G12 | Cash increases in steps up to 100% at four non-positive scores among twelve risk ETFs. | [Combine both LQD weights](examples/vaa_g12.py) |
+
+This G4 example uses a flat BND price to trigger full cash protection.
+IEF has the highest cash momentum at the December close.
+
+```python
+import pandas as pd
+
+from taaportfolios.vaa import VAA_G4
+
+risk = ["VOO", "VEA", "VWO", "BND"]
+cash = ["LQD", "IEF", "SHY"]
+months = pd.period_range("2023-12", periods=13, freq="M").astype(str)
+prices = pd.DataFrame(100.0, index=months, columns=risk + cash)
+prices.loc["2024-12", risk] = [110, 108, 105, 100]
+prices.loc["2024-12", "IEF"] = 102
+
+strategy = VAA_G4(prices, risk_assets=risk, cash_assets=cash, T=2)
+print(f"January 2025 IEF weight: {strategy.allocations().at['2024-12', 'IEF']:.0%}")
+```
+
+Expected output is `January 2025 IEF weight: 100%`. See the
+[VAA guide](docs/strategies/vaa.md) for the cash allocation table, input
+columns, return timing and the two roles of LQD in G12.
+
 ## Tests
 
 Run `uv run --frozen python -m pytest -q`. The synthetic tests work in a
-fresh checkout. The PAA2 regression tests require private phase 1 snapshots
+fresh checkout. PAA2 and VAA regression tests require private phase 1 snapshots
 under `.references/phase1/` and are skipped if that directory is absent.
