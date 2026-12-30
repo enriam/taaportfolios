@@ -11,3 +11,6 @@ wheels/
 
 # taa papers
 papers/
+
+# Private market data and regression baselines
+/.references/
